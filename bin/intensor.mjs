@@ -1892,6 +1892,13 @@ function checkTurn(root, query, edited) {
   return warnings;
 }
 
+// cli/checkLimit.ts
+var MAX_CHECKS = 8;
+function checkLimit(commandsSinceEdit) {
+  if (commandsSinceEdit <= MAX_CHECKS) return null;
+  return `Not run: ${MAX_CHECKS} commands since the last file edit. Stop running commands. Reply now with what you found, what is still unknown, and one suggested next step, then wait for the user.`;
+}
+
 // cli/scopeLock.ts
 import path6 from "node:path";
 var PROPOSE_CHANGES_TOOL = {
@@ -3028,9 +3035,18 @@ function toggleCliSkillEnabled(skillName, _installDir) {
   writeCliJsonAtomic(getDisabledCliSkillsPath(), { disabled: Array.from(disabled) }, 384);
   return nowEnabled;
 }
+function locateSkillFiles(text, filePath) {
+  if (path10.basename(filePath).toLowerCase() !== "skill.md") return text;
+  const dir = path10.dirname(filePath);
+  const name = path10.basename(dir).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const own = new RegExp(`(?<![\\w/~.-])\\.(?:agents|claude|codex)/skills/${name}/`, "g");
+  return `This skill's folder is ${dir}. Its scripts and reference files are there, not in the project.
+
+${text.replace(own, () => `${dir}/`)}`;
+}
 function readSkillText(skill) {
   try {
-    return fs6.readFileSync(skill.filePath, "utf8").trim();
+    return locateSkillFiles(fs6.readFileSync(skill.filePath, "utf8").trim(), skill.filePath);
   } catch {
     return skill.content;
   }
@@ -5142,6 +5158,7 @@ Resume this session with: intensor --resume ${sessionId}
     return [...discoverOpts, ...installedOpts, ...marketplaceOpts];
   }, [workspaceRoot2, installDir2]);
   const requestRef = useRef({ query: "", skills: [], libraries: [] });
+  const checksRef = useRef(0);
   const scopeLockRef = useRef(null);
   const attachedRef = useRef(/* @__PURE__ */ new Set());
   const editedRef = useRef(/* @__PURE__ */ new Map());
@@ -5288,6 +5305,7 @@ ${proposal.summary}`);
           appendLog("diff", `Applied patch ${applied.patch.id} to ${relPath}`, `${name}: ${relPath}`, applied.diff);
           const after = fs8.readFileSync(resolveWorkspacePath(workspaceRoot2, relPath, false), "utf8");
           if (!editedRef.current.has(relPath)) editedRef.current.set(relPath, before);
+          checksRef.current = 0;
           const warnings = checkHtmlEdit(workspaceRoot2, relPath, before, after);
           if (warnings.length > 0) appendLog("warn", `Check ${relPath}:
 ${warnings.join("\n")}
@@ -5306,6 +5324,12 @@ Undo with /rewind.`);
             return JSON.stringify({ error: "Blocked in PLAN mode (read-only). Press Shift+Tab to switch to Ask or Auto." });
           }
           const cmd = String(args2.command ?? "").trim();
+          checksRef.current += 1;
+          const stop = checkLimit(checksRef.current);
+          if (stop) {
+            appendLog("warn", "Stopped repeated checks. Asking the model to report what it found.");
+            return JSON.stringify({ error: stop });
+          }
           const decision = await requestApproval("run_command", `Run command: ${cmd}`, void 0, scopeLockRef.current !== null);
           if (decision === "n") {
             appendLog("warn", `Denied command: ${cmd}`);
@@ -6223,6 +6247,7 @@ ${asked.ambiguous.join("\n")}`);
         nextHistory.filter((m) => m.role === "user").slice(-3).map((m) => m.content).join(" ")
       ));
       scopeLockRef.current = null;
+      checksRef.current = 0;
       const tools2 = [...nativeTools, PROPOSE_CHANGES_TOOL, ...attachedRef.current.size > 0 ? [COPY_ATTACHMENT_TOOL] : [], ...mcpTools, ...skills.length > 0 ? [USE_SKILL_TOOL] : []];
       const readBurst = { read: 0, list: 0, search: 0 };
       const flushReadBurst = () => {

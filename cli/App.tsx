@@ -24,6 +24,7 @@ import {
 } from './config.ts';
 import { checkHtmlEdit } from './htmlCheck.ts';
 import { checkTurn, requestedLibraries } from './requirements.ts';
+import { checkLimit } from './checkLimit.ts';
 import { parseProposal, PROPOSE_CHANGES_TOOL, scopeBlock } from './scopeLock.ts';
 import { arrangeModels, loadModelStatus, runModelCheck, STATE_BADGE } from './modelCheck.ts';
 import {
@@ -727,6 +728,8 @@ function IntensorCodeApp({ workspaceRoot, installDir, initialSession }: CliProps
 
   // Skills and libraries named in the current request, shown with the file list for approval.
   const requestRef = useRef({ query: '', skills: [] as string[], libraries: [] as string[] });
+  // Commands run since the last file edit, so a model cannot keep probing without reporting back.
+  const checksRef = useRef(0);
   // Files the user approved for the current turn; null until propose_changes is approved.
   const scopeLockRef = useRef<Set<string> | null>(null);
   const attachedRef = useRef<Set<string>>(new Set());
@@ -880,6 +883,7 @@ function IntensorCodeApp({ workspaceRoot, installDir, initialSession }: CliProps
           appendLog('diff', `Applied patch ${applied.patch.id} to ${relPath}`, `${name}: ${relPath}`, applied.diff);
           const after = fs.readFileSync(resolveWorkspacePath(workspaceRoot, relPath, false), 'utf8');
           if (!editedRef.current.has(relPath)) editedRef.current.set(relPath, before);
+          checksRef.current = 0;
           const warnings = checkHtmlEdit(workspaceRoot, relPath, before, after);
           if (warnings.length > 0) appendLog('warn', `Check ${relPath}:\n${warnings.join('\n')}\nUndo with /rewind.`);
           return JSON.stringify({
@@ -896,6 +900,12 @@ function IntensorCodeApp({ workspaceRoot, installDir, initialSession }: CliProps
             return JSON.stringify({ error: 'Blocked in PLAN mode (read-only). Press Shift+Tab to switch to Ask or Auto.' });
           }
           const cmd = String(args.command ?? '').trim();
+          checksRef.current += 1;
+          const stop = checkLimit(checksRef.current);
+          if (stop) {
+            appendLog('warn', 'Stopped repeated checks. Asking the model to report what it found.');
+            return JSON.stringify({ error: stop });
+          }
           const decision = await requestApproval('run_command', `Run command: ${cmd}`, undefined, scopeLockRef.current !== null);
           if (decision === 'n') {
             appendLog('warn', `Denied command: ${cmd}`);
@@ -1884,6 +1894,7 @@ function IntensorCodeApp({ workspaceRoot, installDir, initialSession }: CliProps
           nextHistory.filter((m) => m.role === 'user').slice(-3).map((m) => m.content).join(' ')
         ));
       scopeLockRef.current = null;
+      checksRef.current = 0;
       const tools = [...nativeTools, PROPOSE_CHANGES_TOOL, ...(attachedRef.current.size > 0 ? [COPY_ATTACHMENT_TOOL] : []), ...mcpTools, ...(skills.length > 0 ? [USE_SKILL_TOOL] : [])];
 
       const readBurst = { read: 0, list: 0, search: 0 };

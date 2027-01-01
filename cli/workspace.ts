@@ -723,9 +723,18 @@ export function toggleCliSkillEnabled(skillName: string, _installDir?: string): 
 }
 
 /** Full skill file; the indexed `content` is only a short preview. */
+/** Skill instructions often point at their own scripts relative to a project; point them at the installed folder. */
+function locateSkillFiles(text: string, filePath: string): string {
+  if (path.basename(filePath).toLowerCase() !== 'skill.md') return text;
+  const dir = path.dirname(filePath);
+  const name = path.basename(dir).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const own = new RegExp(`(?<![\\w/~.-])\\.(?:agents|claude|codex)/skills/${name}/`, 'g');
+  return `This skill's folder is ${dir}. Its scripts and reference files are there, not in the project.\n\n${text.replace(own, () => `${dir}/`)}`;
+}
+
 export function readSkillText(skill: { filePath: string; content: string }): string {
   try {
-    return fs.readFileSync(skill.filePath, 'utf8').trim();
+    return locateSkillFiles(fs.readFileSync(skill.filePath, 'utf8').trim(), skill.filePath);
   } catch {
     return skill.content;
   }

@@ -23,6 +23,7 @@ import {
   type CliMessage,
 } from './config.ts';
 import { checkHtmlEdit } from './htmlCheck.ts';
+import { checkTurn, requestedLibraries } from './requirements.ts';
 import { parseProposal, PROPOSE_CHANGES_TOOL, scopeBlock } from './scopeLock.ts';
 import { arrangeModels, loadModelStatus, runModelCheck, STATE_BADGE } from './modelCheck.ts';
 import {
@@ -231,7 +232,7 @@ function buildSystemPrompt(opts: {
     `Workspace root: ${opts.workspaceRoot}`,
     `Current mode: ${opts.mode.toUpperCase()} (${opts.mode === 'plan' ? 'read-only planning; do not mutate files or run commands' : opts.mode === 'ask' ? 'ask approval before edits/commands' : 'auto-approve workspace edits'}).`,
     'Before write_file or edit_file, call propose_changes with every file you will change, and change only what the user asked for.',
-    'Do only what was asked: no extra features, styling, files or markup. Before saying you are done, check each requirement against your code, say which you could not verify, and mention unresolved warnings.',
+    'Do only what was asked: no extra features, styling, files or markup. Before saying you are done, check each requirement against your code, say which you could not verify, and mention unresolved warnings. Never mark looks, layout, animation or responsiveness as done or ✅: you cannot see the page, so write "not verified".',
     'After creating or changing app code, offer to install and build it with run_command, unless the user said not to run commands.',
     'Be concise, direct, and grounded in tool output. Never fabricate file contents or command output. Change existing files with small edit_file calls (replace_all=true for repeats); use write_file only for new files. Execute tools immediately rather than ending a turn with "Let me...". Before claiming any frontend or web task is done, run npm run build (or vite build) to confirm zero errors and verify every imported CSS/Tailwind dependency actually exists in package.json.',
   ];
@@ -724,6 +725,8 @@ function IntensorCodeApp({ workspaceRoot, installDir, initialSession }: CliProps
     return [...discoverOpts, ...installedOpts, ...marketplaceOpts];
   }, [workspaceRoot, installDir]);
 
+  // Skills and libraries named in the current request, shown with the file list for approval.
+  const requestRef = useRef({ query: '', skills: [] as string[], libraries: [] as string[] });
   // Files the user approved for the current turn; null until propose_changes is approved.
   const scopeLockRef = useRef<Set<string> | null>(null);
   const attachedRef = useRef<Set<string>>(new Set());
@@ -763,7 +766,9 @@ function IntensorCodeApp({ workspaceRoot, installDir, initialSession }: CliProps
         }
         const proposal = parseProposal(workspaceRoot, args);
         if (!proposal) return JSON.stringify({ error: 'List at least one file with a path and a reason.' });
-        const decision = await requestApproval(name, `Files to change:\n${proposal.summary}`, undefined, true);
+        const { skills: used, libraries } = requestRef.current;
+        const plan = `Files to change:\n${proposal.summary}\nSkills: ${used.join(', ') || 'none'}\nLibraries you asked for: ${libraries.join(', ') || 'none'}`;
+        const decision = await requestApproval(name, plan, undefined, true);
         if (decision === 'n') {
           appendLog('warn', 'Plan rejected');
           return JSON.stringify({ error: 'User rejected the file list. Do not write; ask what to change.' });
@@ -795,6 +800,7 @@ function IntensorCodeApp({ workspaceRoot, installDir, initialSession }: CliProps
         const skill = findSkillByName(skills.filter((s) => s.enabled !== false), wanted);
         if (!skill) return JSON.stringify({ error: `Skill not found: ${wanted}` });
         const text = readSkillText(skill);
+        if (!requestRef.current.skills.includes(skill.name)) requestRef.current.skills.push(skill.name);
         appendLog('tool', `Loaded skill ${skill.name}${text.length > MAX_SKILL_CHARS ? ' (truncated)' : ''}`);
         return fitSkillText(text);
       }
@@ -1846,6 +1852,7 @@ function IntensorCodeApp({ workspaceRoot, installDir, initialSession }: CliProps
       }
       if (asked.ambiguous.length > 0) appendLog('warn', `Several skills match; use the full name.\n${asked.ambiguous.join('\n')}`);
       if (asked.missing.length > 0) appendLog('warn', `Skill not found: ${asked.missing.join(', ')} (see /skills)`);
+      requestRef.current = { query: expanded.prompt, skills: asked.found.map((s) => s.name), libraries: requestedLibraries(expanded.prompt) };
       const systemPrompt = buildSystemPrompt({
         workspaceRoot,
         mode,
@@ -1951,6 +1958,12 @@ function IntensorCodeApp({ workspaceRoot, installDir, initialSession }: CliProps
           } catch {
             // the file was removed
           }
+        }
+        try {
+          const notes = checkTurn(workspaceRoot, requestRef.current.query, [...editedRef.current.keys()]);
+          if (notes.length > 0) appendLog('warn', notes.join('\n'));
+        } catch {
+          // a check must never break the turn
         }
 
         activeAbortRef.current = null;
@@ -2661,7 +2674,7 @@ function IntensorCodeApp({ workspaceRoot, installDir, initialSession }: CliProps
           h(
             Text,
             { color: 'cyan' },
-            `${['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'][spinFrame]} ${liveStatus || (liveStream ? `Streaming (${liveStream.length.toLocaleString()} chars)` : thinkingChars > 0 ? `Thinking (${thinkingChars.toLocaleString()} chars)` : `Waiting for server...${busyElapsedSec >= 30 ? ' endpoint looks queued/stalled: Esc to cancel or /model' : ''}`)} · ${busyElapsedSec}s (Esc to cancel)`
+            `${['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'][spinFrame]} ${liveStatus || (liveStream ? `Streaming (${liveStream.length.toLocaleString()} chars)` : thinkingChars > 0 ? `Thinking (${thinkingChars.toLocaleString()} chars)` : `Waiting for server...${busyElapsedSec >= 30 ? ' no reply yet, possibly queued at the provider. You can keep waiting, or press Esc and try /model' : ''}`)} · ${busyElapsedSec}s (Esc to cancel)`
           ),
           liveStream ? h(Text, { color: 'white' }, liveStream.slice(-800)) : null
         )

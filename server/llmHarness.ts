@@ -160,6 +160,22 @@ export const isFilePath = (p: string): boolean => p.length > 0 && p.length <= 25
 export const installWarnings = (output: string): string[] =>
   output.split('\n').filter((l) => /npm (warn|error).*(deprecated|vulnerab)|\d+ (\w+ )?(severity )?vulnerabilit/i.test(l) && !/\b0 vulnerabilities/.test(l)).slice(0, 8);
 
+/** True when the request names a skill without "+": "use impeccable", "the gsap skill", "design-taste-frontend". */
+function namesSkill(query: string, key: string): boolean {
+  if (key.length < 4) return false;
+  const name = key.split('-').join('[\\s-]+');
+  const text = query.toLowerCase();
+  // A hyphenated name typed exactly is unlikely to be ordinary wording.
+  if (key.includes('-') && new RegExp(`(?<![\\w+./-])${key}(?![\\w/-]|\\.\\w)`).test(text)) return true;
+  if (new RegExp(`(?<![\\w+-])${name}\\s+skill\\b`).test(text)) return true;
+  for (const m of text.matchAll(/\b(?:use|using|apply|follow)\b([^.;:!?\n]{0,120})/g)) {
+    if (/\b(don'?t|do not|never|without)\s+$/.test(text.slice(0, m.index))) continue;
+    const items = m[1].split(/,|\band\b|\bor\b/);
+    if (items.some((i) => new RegExp(`^\\s*(?:(?:the|my)\\s+)?${name}(?:\\s+(?:skills?|to|for)\\b.*)?\\s*$`).test(i))) return true;
+  }
+  return false;
+}
+
 /** Resolves "+name" mentions in a prompt to installed skills (exact name first, then shortest partial match). */
 export function findRequestedSkills<T extends { name: string }>(skills: T[], query: string): { found: T[]; missing: string[]; ambiguous: string[] } {
   const ambiguous: string[] = [];
@@ -177,6 +193,9 @@ export function findRequestedSkills<T extends { name: string }>(skills: T[], que
     const hit = exact ?? partial[0];
     if (!hit) missing.push(term);
     else if (!found.includes(hit)) found.push(hit);
+  }
+  for (const s of skills) {
+    if (!found.includes(s) && namesSkill(query, skillKey(s.name))) found.push(s);
   }
   return { found, missing, ambiguous };
 }

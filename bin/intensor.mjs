@@ -122,6 +122,19 @@ var capToolResult = (name, text) => name === "use_skill" ? text : text.slice(0, 
 var isDroppedConnection = (e) => e instanceof Error && /terminated|fetch failed|ECONNRESET|other side closed|socket hang up/i.test(`${e.message} ${String(e.cause ?? "")}`);
 var isFilePath = (p) => p.length > 0 && p.length <= 255 && !/[\n\r\0]/.test(p);
 var installWarnings = (output) => output.split("\n").filter((l) => /npm (warn|error).*(deprecated|vulnerab)|\d+ (\w+ )?(severity )?vulnerabilit/i.test(l) && !/\b0 vulnerabilities/.test(l)).slice(0, 8);
+function namesSkill(query, key2) {
+  if (key2.length < 4) return false;
+  const name = key2.split("-").join("[\\s-]+");
+  const text = query.toLowerCase();
+  if (key2.includes("-") && new RegExp(`(?<![\\w+./-])${key2}(?![\\w/-]|\\.\\w)`).test(text)) return true;
+  if (new RegExp(`(?<![\\w+-])${name}\\s+skill\\b`).test(text)) return true;
+  for (const m of text.matchAll(/\b(?:use|using|apply|follow)\b([^.;:!?\n]{0,120})/g)) {
+    if (/\b(don'?t|do not|never|without)\s+$/.test(text.slice(0, m.index))) continue;
+    const items = m[1].split(/,|\band\b|\bor\b/);
+    if (items.some((i) => new RegExp(`^\\s*(?:(?:the|my)\\s+)?${name}(?:\\s+(?:skills?|to|for)\\b.*)?\\s*$`).test(i))) return true;
+  }
+  return false;
+}
 function findRequestedSkills(skills, query) {
   const ambiguous = [];
   const found = [];
@@ -138,12 +151,15 @@ function findRequestedSkills(skills, query) {
     if (!hit) missing.push(term);
     else if (!found.includes(hit)) found.push(hit);
   }
+  for (const s of skills) {
+    if (!found.includes(s) && namesSkill(query, skillKey(s.name))) found.push(s);
+  }
   return { found, missing, ambiguous };
 }
 
 // cli/App.tsx
-import fs7 from "node:fs";
-import path12 from "node:path";
+import fs8 from "node:fs";
+import path13 from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import { Box, Static, Text, render, useApp, useInput } from "ink";
@@ -1816,8 +1832,68 @@ function checkHtmlEdit(root, file, before, after) {
   return [...problems(root, file, after)].filter((p) => !old.has(p));
 }
 
-// cli/scopeLock.ts
+// cli/requirements.ts
+import fs5 from "node:fs";
 import path5 from "node:path";
+var LIBRARIES = [
+  { name: "GSAP", asked: /\bgsap\b/i, used: /["'](@gsap\/react|gsap(\/[^"']*)?)["']|<script[^>]+gsap/i },
+  { name: "Framer Motion", asked: /\bframer[\s-]?motion\b/i, used: /["'](framer-motion|motion\/react|motion)["']|<script[^>]+(framer-)?motion/i },
+  { name: "Three.js", asked: /\bthree\.?js\b/i, used: /["']three(\/[^"']*)?["']|<script[^>]+three/i },
+  { name: "Lenis", asked: /\blenis\b/i, used: /["'](lenis(\/[^"']*)?|@studio-freight\/lenis)["']|<script[^>]+lenis/i },
+  { name: "Lottie", asked: /\blottie\b/i, used: /["'](lottie-web|lottie-react|@lottiefiles\/[^"']+)["']|<script[^>]+lottie/i },
+  { name: "Anime.js", asked: /\banime\.?js\b/i, used: /["']animejs(\/[^"']*)?["']|<script[^>]+anime/i }
+];
+var NEGATED = /\b(no|not|without|don'?t|do not|never|avoid|remove)\s+(\w+\s+){0,2}$/i;
+function requestedLibraries(query) {
+  return LIBRARIES.filter((lib) => {
+    const hit = lib.asked.exec(query);
+    return hit !== null && !NEGATED.test(query.slice(0, hit.index));
+  }).map((lib) => lib.name);
+}
+var SKIP = /* @__PURE__ */ new Set(["node_modules", "dist", "build", "out", "vendor", "coverage"]);
+var SOURCE = /\.(html?|[cm]?[jt]sx?|vue|svelte|astro|php|css|scss)$/i;
+var WEB = /\.(html?|[jt]sx|vue|svelte|astro|css|scss)$/i;
+function sourceFiles(root) {
+  const files = [];
+  const walk = (dir, depth) => {
+    for (const e of fs5.readdirSync(dir, { withFileTypes: true })) {
+      if (files.length >= 500 || e.name.startsWith(".") || SKIP.has(e.name)) continue;
+      const full = path5.join(dir, e.name);
+      if (e.isDirectory()) {
+        if (depth < 6) walk(full, depth + 1);
+      } else if (SOURCE.test(e.name) && !/\.min\./.test(e.name) && fs5.statSync(full).size < 5e5) {
+        files.push(full);
+      }
+    }
+  };
+  walk(root, 0);
+  return files;
+}
+function checkTurn(root, query, edited) {
+  if (edited.length === 0) return [];
+  const libs = requestedLibraries(query);
+  const web = edited.some((f) => WEB.test(f));
+  if (libs.length === 0 && !web) return [];
+  const files = sourceFiles(root).map((file) => ({ file, text: fs5.readFileSync(file, "utf8") }));
+  const warnings = [];
+  for (const lib of LIBRARIES.filter((l) => libs.includes(l.name))) {
+    if (!files.some((f) => lib.used.test(f.text))) warnings.push(`You asked for ${lib.name}, but no file imports it.`);
+  }
+  if (web) {
+    for (const { file } of files) {
+      const name = path5.basename(file);
+      if (!/\.(css|scss)$/i.test(name) || name.startsWith("_")) continue;
+      if (!files.some((f) => f.file !== file && f.text.includes(name))) {
+        warnings.push(`${path5.relative(root, file)} does not appear to be imported by any file, so its styles may not apply.`);
+      }
+    }
+    warnings.push("Not verified: Intensor has not viewed the page. Layout, styling, animation and mobile view are unchecked, even if marked done above.");
+  }
+  return warnings;
+}
+
+// cli/scopeLock.ts
+import path6 from "node:path";
 var PROPOSE_CHANGES_TOOL = {
   type: "function",
   function: {
@@ -1835,7 +1911,7 @@ var PROPOSE_CHANGES_TOOL = {
     }
   }
 };
-var key = (root, file) => path5.relative(root, path5.resolve(root, file));
+var key = (root, file) => path6.relative(root, path6.resolve(root, file));
 function parseProposal(root, args2) {
   const files = Array.isArray(args2.files) ? args2.files : [];
   const valid = files.filter((f) => typeof f?.path === "string" && f.path.trim());
@@ -1851,8 +1927,8 @@ function scopeBlock(root, lock, file) {
 }
 
 // cli/modelCheck.ts
-import path6 from "node:path";
-var statusPath = () => path6.join(getCliHomeDir(), "model-status.json");
+import path7 from "node:path";
+var statusPath = () => path7.join(getCliHomeDir(), "model-status.json");
 var loadModelStatus = () => readCliJson(statusPath()) ?? {};
 var saveModelStatus = (map) => writeCliJsonAtomic(statusPath(), map, 384);
 var STATE_BADGE = {
@@ -1940,13 +2016,13 @@ async function runModelCheck(models, keys, signal, onResult) {
 
 // cli/workspace.ts
 import crypto5 from "node:crypto";
-import fs5 from "node:fs";
+import fs6 from "node:fs";
 import os2 from "node:os";
-import path9 from "node:path";
+import path10 from "node:path";
 import { spawn } from "node:child_process";
 
 // server/zipUtils.ts
-import path7 from "node:path";
+import path8 from "node:path";
 import JSZip from "jszip";
 var MAX_ZIP_ENTRIES = 500;
 var MAX_ZIP_UNCOMPRESSED_BYTES = 15 * 1024 * 1024;
@@ -1954,7 +2030,7 @@ var MAX_SINGLE_ENTRY_RATIO = 100;
 var RATIO_CHECK_MIN_BYTES = 1024 * 1024;
 function shouldSkipMetadataPath(entryName) {
   const normalized = entryName.replace(/\\/g, "/");
-  return normalized.startsWith("__MACOSX/") || normalized.includes("/__MACOSX/") || normalized === "__MACOSX" || path7.posix.basename(normalized) === ".DS_Store" || path7.posix.basename(normalized) === "Thumbs.db";
+  return normalized.startsWith("__MACOSX/") || normalized.includes("/__MACOSX/") || normalized === "__MACOSX" || path8.posix.basename(normalized) === ".DS_Store" || path8.posix.basename(normalized) === "Thumbs.db";
 }
 function validateSafeZipPath(rawName) {
   if (!rawName || typeof rawName !== "string") {
@@ -1973,7 +2049,7 @@ function validateSafeZipPath(rawName) {
       throw new Error(`Zip-slip blocked (parent traversal): ${rawName}`);
     }
   }
-  const posixNorm = path7.posix.normalize(normalized);
+  const posixNorm = path8.posix.normalize(normalized);
   if (posixNorm === ".." || posixNorm.startsWith("../") || posixNorm.startsWith("/")) {
     throw new Error(`Zip-slip blocked (normalized traversal): ${rawName}`);
   }
@@ -2032,7 +2108,7 @@ async function inspectZipBuffer(buffer, limits = {}) {
 
 // server/agents.ts
 import crypto4 from "node:crypto";
-import path8 from "node:path";
+import path9 from "node:path";
 import * as yaml from "js-yaml";
 var ALWAYS_FORBIDDEN_PATHS = [".env", ".env.local", ".env.production", "data/auth.json", ".git/", ".git", "data/.vault-key"];
 var AGENTS_FILE = resolveInside(DATA_DIR, "agents-store.json");
@@ -2086,12 +2162,12 @@ function parseKnowledgeEntries(files, packName) {
   const skills = [];
   for (const file of files) {
     const rel = file.name.replace(/\\/g, "/");
-    const base = path8.posix.basename(rel);
+    const base = path9.posix.basename(rel);
     const upperBase = base.toUpperCase();
     const content = file.content.trim();
     if (!content) continue;
     const sourceHash = computeSourceHash(content);
-    const effectivePack = packName?.trim() || path8.posix.dirname(rel).split("/").filter((s) => s && s !== ".")[0] || "Custom Pack";
+    const effectivePack = packName?.trim() || path9.posix.dirname(rel).split("/").filter((s) => s && s !== ".")[0] || "Custom Pack";
     if (rel.includes(".claude/agents/") && base.endsWith(".md")) {
       const { meta, body } = parseYamlFrontmatter(content);
       const name = typeof meta.name === "string" && meta.name.trim() ? meta.name.trim() : base.replace(/\.md$/i, "");
@@ -2138,7 +2214,7 @@ function parseKnowledgeEntries(files, packName) {
     }
     if (upperBase === "SKILL.MD") {
       const { meta, body } = parseYamlFrontmatter(content);
-      const folderName = path8.posix.basename(path8.posix.dirname(rel));
+      const folderName = path9.posix.basename(path9.posix.dirname(rel));
       const name = typeof meta.name === "string" && meta.name.trim() ? meta.name.trim() : folderName && folderName !== "." ? folderName : "skill";
       const desc = typeof meta.description === "string" && meta.description.trim() ? meta.description.trim() : body.split("\n").find((l) => l.trim() && !l.startsWith("#"))?.trim().slice(0, 180) || `Skill from ${rel}`;
       const triggerRaw = Array.isArray(meta.triggers) ? meta.triggers.map(String) : [];
@@ -2245,7 +2321,7 @@ async function importFromGitHubUrl(rawUrl, packNameOverride) {
   const treeJson = await treeRes.json();
   const candidates = (treeJson.tree ?? []).filter((entry) => entry.type === "blob" && typeof entry.path === "string").filter((entry) => !treeSubPath || entry.path.startsWith(treeSubPath)).filter((entry) => {
     const p = entry.path;
-    const b = path8.posix.basename(p).toUpperCase();
+    const b = path9.posix.basename(p).toUpperCase();
     return b === "AGENTS.MD" || b === "CLAUDE.MD" || b === ".CURSORRULES" || b === ".WINDSURFRULES" || b === "SKILL-CATALOG.MD" || b === "SKILL.MD" || p.includes(".claude/agents/") && p.endsWith(".md");
   }).slice(0, 60);
   if (candidates.length === 0) {
@@ -2403,7 +2479,7 @@ function isSensitivePath(relPath, forWrite) {
   if (!norm || norm.includes("\0")) return "Invalid empty or null-byte path.";
   const parts = norm.split("/");
   if (parts.includes("..")) return "Parent directory traversal is blocked.";
-  if (path9.isAbsolute(relPath)) return "Absolute paths are blocked outside the workspace.";
+  if (path10.isAbsolute(relPath)) return "Absolute paths are blocked outside the workspace.";
   for (const blocked of ALWAYS_BLOCKED_REL_PATHS) {
     if (norm === blocked || norm.startsWith(`${blocked}/`)) {
       return `Access to protected path "${blocked}" is blocked.`;
@@ -2421,13 +2497,13 @@ function isSensitivePath(relPath, forWrite) {
 }
 function resolveWorkspacePath(workspaceRoot2, relPath, forWrite) {
   let effectivePath = relPath.trim();
-  if (path9.isAbsolute(effectivePath)) {
-    const absRoot = path9.resolve(workspaceRoot2);
-    const absTarget = path9.resolve(effectivePath);
+  if (path10.isAbsolute(effectivePath)) {
+    const absRoot = path10.resolve(workspaceRoot2);
+    const absTarget = path10.resolve(effectivePath);
     if (absTarget === absRoot) {
       effectivePath = ".";
-    } else if (absTarget.startsWith(`${absRoot}${path9.sep}`)) {
-      effectivePath = path9.relative(absRoot, absTarget);
+    } else if (absTarget.startsWith(`${absRoot}${path10.sep}`)) {
+      effectivePath = path10.relative(absRoot, absTarget);
     }
   }
   const check = isSensitivePath(effectivePath, forWrite);
@@ -2479,7 +2555,7 @@ function buildUnifiedDiff(oldText, newText, filePath) {
   return { filePath, added, removed, lines: cappedLines, isNewFile };
 }
 function getPatchesDir(workspaceRoot2) {
-  return path9.join(workspaceRoot2, ".intensor", "patches");
+  return path10.join(workspaceRoot2, ".intensor", "patches");
 }
 function savePatchRecord(workspaceRoot2, entry) {
   const dir = getPatchesDir(workspaceRoot2);
@@ -2498,17 +2574,17 @@ function savePatchRecord(workspaceRoot2, entry) {
     removed: diff.removed,
     createdAt: new Date(lastPatchTime).toISOString()
   };
-  writeCliJsonAtomic(path9.join(dir, `${id}.json`), record, 384);
+  writeCliJsonAtomic(path10.join(dir, `${id}.json`), record, 384);
   return record;
 }
 var lastPatchTime = 0;
 function listPatchRecords(workspaceRoot2) {
   const dir = getPatchesDir(workspaceRoot2);
-  if (!fs5.existsSync(dir)) return [];
-  const files = fs5.readdirSync(dir).filter((f) => f.startsWith("pch_") && f.endsWith(".json"));
+  if (!fs6.existsSync(dir)) return [];
+  const files = fs6.readdirSync(dir).filter((f) => f.startsWith("pch_") && f.endsWith(".json"));
   const out = [];
   for (const f of files) {
-    const rec = readCliJson(path9.join(dir, f));
+    const rec = readCliJson(path10.join(dir, f));
     if (rec?.id) out.push(rec);
   }
   return out.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
@@ -2524,27 +2600,27 @@ function rewindPatch(workspaceRoot2, patchId) {
   }
   const fullPath = resolveWorkspacePath(workspaceRoot2, target.filePath, true);
   if (target.existedBefore) {
-    ensureCliDir(path9.dirname(fullPath));
-    fs5.writeFileSync(fullPath, target.previousContent, "utf8");
-  } else if (fs5.existsSync(fullPath)) {
-    fs5.unlinkSync(fullPath);
+    ensureCliDir(path10.dirname(fullPath));
+    fs6.writeFileSync(fullPath, target.previousContent, "utf8");
+  } else if (fs6.existsSync(fullPath)) {
+    fs6.unlinkSync(fullPath);
   }
-  const patchFile = path9.join(getPatchesDir(workspaceRoot2), `${target.id}.json`);
+  const patchFile = path10.join(getPatchesDir(workspaceRoot2), `${target.id}.json`);
   try {
-    fs5.unlinkSync(patchFile);
+    fs6.unlinkSync(patchFile);
   } catch {
   }
   return { restored: target };
 }
 function listWorkspaceFiles(workspaceRoot2, relDir = ".", maxEntries = 200) {
   const base = relDir === "." || !relDir.trim() ? workspaceRoot2 : resolveWorkspacePath(workspaceRoot2, relDir, false);
-  if (!fs5.existsSync(base)) return [];
+  if (!fs6.existsSync(base)) return [];
   const results = [];
   const walk = (dir, depth) => {
     if (results.length >= maxEntries || depth > 8) return;
     let entries;
     try {
-      entries = fs5.readdirSync(dir, { withFileTypes: true });
+      entries = fs6.readdirSync(dir, { withFileTypes: true });
     } catch {
       return;
     }
@@ -2552,8 +2628,8 @@ function listWorkspaceFiles(workspaceRoot2, relDir = ".", maxEntries = 200) {
       if (results.length >= maxEntries) return;
       if (ent.isSymbolicLink()) continue;
       if (ALWAYS_BLOCKED_SEGMENTS.has(ent.name)) continue;
-      const full = path9.join(dir, ent.name);
-      const rel = normalizeRelPath(path9.relative(workspaceRoot2, full));
+      const full = path10.join(dir, ent.name);
+      const rel = normalizeRelPath(path10.relative(workspaceRoot2, full));
       if (ALWAYS_BLOCKED_REL_PATHS.some((b) => rel === b || rel.startsWith(`${b}/`))) continue;
       if (ent.isDirectory()) {
         walk(full, depth + 1);
@@ -2567,11 +2643,11 @@ function listWorkspaceFiles(workspaceRoot2, relDir = ".", maxEntries = 200) {
 }
 function readWorkspaceFile(workspaceRoot2, relPath, maxChars = 4e4) {
   const full = resolveWorkspacePath(workspaceRoot2, relPath, false);
-  if (!fs5.existsSync(full)) throw new Error(`File not found: ${relPath}`);
-  const stat = fs5.lstatSync(full);
+  if (!fs6.existsSync(full)) throw new Error(`File not found: ${relPath}`);
+  const stat = fs6.lstatSync(full);
   if (stat.isDirectory()) throw new Error(`Path is a directory: ${relPath}`);
   if (stat.size > 2 * 1024 * 1024) throw new Error(`File too large (${stat.size} bytes): ${relPath}`);
-  const raw = fs5.readFileSync(full, "utf8");
+  const raw = fs6.readFileSync(full, "utf8");
   if (raw.length > maxChars) {
     return `${raw.slice(0, maxChars)}
 ... [truncated ${raw.length - maxChars} chars]`;
@@ -2596,9 +2672,9 @@ function searchWorkspaceFiles(workspaceRoot2, query, maxHits = 50) {
     if (/\.(png|jpg|jpeg|gif|webp|woff2?|ttf|eot|zip|pdf|ico|mp4|webm|lock)$/i.test(rel)) continue;
     try {
       const full = resolveWorkspacePath(workspaceRoot2, rel, false);
-      const stat = fs5.lstatSync(full);
+      const stat = fs6.lstatSync(full);
       if (stat.size > 512 * 1024) continue;
-      const lines = fs5.readFileSync(full, "utf8").split(/\r?\n/);
+      const lines = fs6.readFileSync(full, "utf8").split(/\r?\n/);
       for (let i = 0; i < lines.length; i++) {
         if (lines[i].toLowerCase().includes(needle)) {
           hits.push({ file: rel, line: i + 1, text: lines[i].trim().slice(0, 180) });
@@ -2612,8 +2688,8 @@ function searchWorkspaceFiles(workspaceRoot2, query, maxHits = 50) {
 }
 function applyWriteFile(workspaceRoot2, relPath, content, reason = "write_file") {
   const full = resolveWorkspacePath(workspaceRoot2, relPath, true);
-  const existed = fs5.existsSync(full);
-  const prev = existed ? fs5.readFileSync(full, "utf8") : "";
+  const existed = fs6.existsSync(full);
+  const prev = existed ? fs6.readFileSync(full, "utf8") : "";
   const patch = savePatchRecord(workspaceRoot2, {
     filePath: relPath,
     reason,
@@ -2621,14 +2697,14 @@ function applyWriteFile(workspaceRoot2, relPath, content, reason = "write_file")
     previousContent: prev,
     newContent: content
   });
-  ensureCliDir(path9.dirname(full));
-  fs5.writeFileSync(full, content, "utf8");
+  ensureCliDir(path10.dirname(full));
+  fs6.writeFileSync(full, content, "utf8");
   return { patch, diff: buildUnifiedDiff(prev, content, normalizeRelPath(relPath)) };
 }
 function applyEditFile(workspaceRoot2, relPath, oldText, newText, reason = "edit_file", replaceAll = false) {
   const full = resolveWorkspacePath(workspaceRoot2, relPath, true);
-  if (!fs5.existsSync(full)) throw new Error(`File not found: ${relPath}`);
-  const prev = fs5.readFileSync(full, "utf8");
+  if (!fs6.existsSync(full)) throw new Error(`File not found: ${relPath}`);
+  const prev = fs6.readFileSync(full, "utf8");
   if (!oldText || !prev.includes(oldText)) {
     throw new Error(`Target snippet not found in ${relPath}.`);
   }
@@ -2646,7 +2722,7 @@ function applyEditFile(workspaceRoot2, relPath, oldText, newText, reason = "edit
     previousContent: prev,
     newContent: updated
   });
-  fs5.writeFileSync(full, updated, "utf8");
+  fs6.writeFileSync(full, updated, "utf8");
   return { patch, diff: buildUnifiedDiff(prev, updated, normalizeRelPath(relPath)) };
 }
 function runWorkspaceCommand(workspaceRoot2, commandLine, options = {}) {
@@ -2765,15 +2841,15 @@ function extractDraggedImageAttachments(input) {
     const rawPath = (m[2] || m[3] || "").replace(/\\ /g, " ").trim();
     if (!rawPath) continue;
     try {
-      if (!fs5.existsSync(rawPath)) continue;
-      const stat = fs5.statSync(rawPath);
+      if (!fs6.existsSync(rawPath)) continue;
+      const stat = fs6.statSync(rawPath);
       if (!stat.isFile() || stat.size === 0 || stat.size > 6 * 1024 * 1024) continue;
-      const ext = path9.extname(rawPath).toLowerCase();
+      const ext = path10.extname(rawPath).toLowerCase();
       const mime = mimeMap[ext];
       if (!mime) continue;
-      const b64 = fs5.readFileSync(rawPath).toString("base64");
-      images.push({ name: path9.basename(rawPath), path: path9.resolve(rawPath), dataUrl: `data:${mime};base64,${b64}` });
-      cleaned = cleaned.replace(m[0], `[Attached image: ${path9.basename(rawPath)} (file: ${path9.resolve(rawPath)})]`);
+      const b64 = fs6.readFileSync(rawPath).toString("base64");
+      images.push({ name: path10.basename(rawPath), path: path10.resolve(rawPath), dataUrl: `data:${mime};base64,${b64}` });
+      cleaned = cleaned.replace(m[0], `[Attached image: ${path10.basename(rawPath)} (file: ${path10.resolve(rawPath)})]`);
     } catch {
     }
   }
@@ -2788,12 +2864,12 @@ var COPY_ATTACHMENT_TOOL = {
   }
 };
 function copyAttachment(workspaceRoot2, attached, from, to) {
-  if (!attached.has(path9.resolve(from))) throw new Error("Only images the user attached can be copied.");
+  if (!attached.has(path10.resolve(from))) throw new Error("Only images the user attached can be copied.");
   if (!/\.(png|jpe?g|webp|gif)$/i.test(to)) throw new Error("The destination must be an image file name.");
   const dest = resolveWorkspacePath(workspaceRoot2, to, true);
-  if (fs5.existsSync(dest)) throw new Error(`${to} already exists. Choose another name.`);
-  fs5.mkdirSync(path9.dirname(dest), { recursive: true });
-  fs5.copyFileSync(path9.resolve(from), dest);
+  if (fs6.existsSync(dest)) throw new Error(`${to} already exists. Choose another name.`);
+  fs6.mkdirSync(path10.dirname(dest), { recursive: true });
+  fs6.copyFileSync(path10.resolve(from), dest);
   return to;
 }
 function getWorkspaceToolDefinitions() {
@@ -2918,10 +2994,10 @@ function loadProjectInstructionFiles(workspaceRoot2) {
   const loaded = [];
   const sections = [];
   for (const rel of candidates) {
-    const full = path9.join(workspaceRoot2, rel);
+    const full = path10.join(workspaceRoot2, rel);
     try {
-      if (!fs5.existsSync(full) || fs5.lstatSync(full).isSymbolicLink()) continue;
-      const text = fs5.readFileSync(full, "utf8").trim();
+      if (!fs6.existsSync(full) || fs6.lstatSync(full).isSymbolicLink()) continue;
+      const text = fs6.readFileSync(full, "utf8").trim();
       if (!text) continue;
       loaded.push(rel);
       sections.push(`## Project Instructions (${rel})
@@ -2932,7 +3008,7 @@ ${text.slice(0, 8e3)}`);
   return { filesLoaded: loaded, combinedPrompt: sections.join("\n\n") };
 }
 function getDisabledCliSkillsPath() {
-  return path9.join(getCliHomeDir(), "disabled-skills.json");
+  return path10.join(getCliHomeDir(), "disabled-skills.json");
 }
 function loadDisabledCliSkills() {
   const raw = readCliJson(getDisabledCliSkillsPath());
@@ -2954,7 +3030,7 @@ function toggleCliSkillEnabled(skillName, _installDir) {
 }
 function readSkillText(skill) {
   try {
-    return fs5.readFileSync(skill.filePath, "utf8").trim();
+    return fs6.readFileSync(skill.filePath, "utf8").trim();
   } catch {
     return skill.content;
   }
@@ -2963,35 +3039,35 @@ function discoverMultiPathSkills(workspaceRoot2, installDir2) {
   const home = os2.homedir();
   const disabled = loadDisabledCliSkills();
   const roots = [
-    { dir: path9.join(home, ".claude", "skills"), source: "~/.claude/skills" },
-    { dir: path9.join(home, ".claude", "plugins"), source: "~/.claude/plugins" },
-    { dir: path9.join(home, ".claude", "commands"), source: "~/.claude/commands" },
-    { dir: path9.join(home, ".claude", "agents"), source: "~/.claude/agents" },
-    { dir: path9.join(home, ".agents", "skills"), source: "~/.agents/skills" },
-    { dir: path9.join(home, ".codex", "skills"), source: "~/.codex/skills" },
-    { dir: path9.join(home, ".cursor", "skills"), source: "~/.cursor/skills" },
+    { dir: path10.join(home, ".claude", "skills"), source: "~/.claude/skills" },
+    { dir: path10.join(home, ".claude", "plugins"), source: "~/.claude/plugins" },
+    { dir: path10.join(home, ".claude", "commands"), source: "~/.claude/commands" },
+    { dir: path10.join(home, ".claude", "agents"), source: "~/.claude/agents" },
+    { dir: path10.join(home, ".agents", "skills"), source: "~/.agents/skills" },
+    { dir: path10.join(home, ".codex", "skills"), source: "~/.codex/skills" },
+    { dir: path10.join(home, ".cursor", "skills"), source: "~/.cursor/skills" },
     { dir: getCliPluginsDir(), source: "~/.intensor/plugins" },
-    { dir: path9.join(getCliHomeDir(), "skills"), source: "~/.intensor/skills" },
-    { dir: path9.join(workspaceRoot2, ".intensor", "skills"), source: "workspace/.intensor/skills" },
-    { dir: path9.join(workspaceRoot2, ".claude", "skills"), source: "workspace/.claude/skills" },
-    { dir: path9.join(workspaceRoot2, ".claude", "commands"), source: "workspace/.claude/commands" },
-    { dir: path9.join(workspaceRoot2, ".claude", "agents"), source: "workspace/.claude/agents" },
-    { dir: path9.join(workspaceRoot2, ".agents", "skills"), source: "workspace/.agents/skills" },
-    { dir: path9.join(workspaceRoot2, ".codex", "skills"), source: "workspace/.codex/skills" },
-    { dir: path9.join(workspaceRoot2, ".impeccable"), source: "workspace/.impeccable" }
+    { dir: path10.join(getCliHomeDir(), "skills"), source: "~/.intensor/skills" },
+    { dir: path10.join(workspaceRoot2, ".intensor", "skills"), source: "workspace/.intensor/skills" },
+    { dir: path10.join(workspaceRoot2, ".claude", "skills"), source: "workspace/.claude/skills" },
+    { dir: path10.join(workspaceRoot2, ".claude", "commands"), source: "workspace/.claude/commands" },
+    { dir: path10.join(workspaceRoot2, ".claude", "agents"), source: "workspace/.claude/agents" },
+    { dir: path10.join(workspaceRoot2, ".agents", "skills"), source: "workspace/.agents/skills" },
+    { dir: path10.join(workspaceRoot2, ".codex", "skills"), source: "workspace/.codex/skills" },
+    { dir: path10.join(workspaceRoot2, ".impeccable"), source: "workspace/.impeccable" }
   ];
   if (installDir2) {
-    roots.push({ dir: path9.join(installDir2, "data", "skills"), source: "data/skills" });
+    roots.push({ dir: path10.join(installDir2, "data", "skills"), source: "data/skills" });
   }
   const found = [];
   const seenFiles = /* @__PURE__ */ new Set();
   const seenNames = /* @__PURE__ */ new Set();
   const visitedDirs = /* @__PURE__ */ new Set();
   const walk = (dir, source, depth) => {
-    if (depth > 7 || !fs5.existsSync(dir)) return;
+    if (depth > 7 || !fs6.existsSync(dir)) return;
     let realDir = dir;
     try {
-      realDir = fs5.realpathSync(dir);
+      realDir = fs6.realpathSync(dir);
     } catch {
       return;
     }
@@ -2999,16 +3075,16 @@ function discoverMultiPathSkills(workspaceRoot2, installDir2) {
     visitedDirs.add(realDir);
     let entries;
     try {
-      entries = fs5.readdirSync(dir, { withFileTypes: true });
+      entries = fs6.readdirSync(dir, { withFileTypes: true });
     } catch {
       return;
     }
     for (const ent of entries) {
       if (ent.name === "node_modules" || ent.name === ".git" || ent.name === ".DS_Store") continue;
-      const full = path9.join(dir, ent.name);
+      const full = path10.join(dir, ent.name);
       let stat;
       try {
-        stat = fs5.statSync(full);
+        stat = fs6.statSync(full);
       } catch {
         continue;
       }
@@ -3017,25 +3093,25 @@ function discoverMultiPathSkills(workspaceRoot2, installDir2) {
       } else if (stat.isFile() && stat.size > 0 && stat.size <= 25e4) {
         const lower = ent.name.toLowerCase();
         const root = roots.find((r) => r.source === source).dir;
-        const relDirs = path9.relative(root, dir).split(path9.sep);
+        const relDirs = path10.relative(root, dir).split(path10.sep);
         const isSkillFile = lower === "skill.md" || lower.endsWith(".skill.md") || lower.endsWith(".md") && lower !== "readme.md" && lower !== "license.md" && lower !== "changelog.md" && (depth === 0 || source.endsWith("/commands") || source.endsWith("/agents") || relDirs.includes("commands") || relDirs.includes("agents") || source === "~/.intensor/plugins" && depth === 1);
         if (!isSkillFile) continue;
         let realFile = full;
         try {
-          realFile = fs5.realpathSync(full);
+          realFile = fs6.realpathSync(full);
         } catch {
           realFile = full;
         }
         if (seenFiles.has(realFile)) continue;
         seenFiles.add(realFile);
         try {
-          const content = fs5.readFileSync(realFile, "utf8").trim();
+          const content = fs6.readFileSync(realFile, "utf8").trim();
           if (!content) continue;
           const front = /^---\r?\n([\s\S]*?)\r?\n---/.exec(content)?.[1] ?? "";
           const nameMatch = /^name:\s*(.+)$/m.exec(front);
           const block = /^description:[ \t]*[|>][+-]?[ \t]*\r?\n((?:(?:[ \t]+.*)?(?:\r?\n|$))+)/m.exec(front);
           const descMatch = block ? [block[0], block[1].replace(/\s+/g, " ")] : /^description:[ \t]*(.+)$/m.exec(front);
-          const fallback = lower === "skill.md" ? path9.basename(path9.dirname(full)) : ent.name.replace(/\.md$/i, "");
+          const fallback = lower === "skill.md" ? path10.basename(path10.dirname(full)) : ent.name.replace(/\.md$/i, "");
           const name = (nameMatch?.[1] || fallback || ent.name).trim().replace(/^["']|["']$/g, "");
           const normKey = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
           if (!normKey || normKey === "template" || /[{}[\]]/.test(name) || lower.startsWith("_") || seenNames.has(normKey)) continue;
@@ -3082,7 +3158,7 @@ description: ${sk.description.replace(/\n/g, " ")}
 
 ${sk.content}
 `;
-      fs5.writeFileSync(resolveInside(subDir, "SKILL.md"), md, "utf8");
+      fs6.writeFileSync(resolveInside(subDir, "SKILL.md"), md, "utf8");
       count++;
     }
     for (const ag of imported.agents) {
@@ -3094,7 +3170,7 @@ description: ${ag.description.replace(/\n/g, " ")}
 
 ${ag.instructions}
 `;
-      fs5.writeFileSync(resolveInside(packDir, `${slug}.md`), md, "utf8");
+      fs6.writeFileSync(resolveInside(packDir, `${slug}.md`), md, "utf8");
       count++;
     }
     return { packName: item.name, filesInstalled: count, targetDir: packDir };
@@ -3107,7 +3183,7 @@ description: ${item.builtInSkill.description}
 
 ${item.builtInSkill.content}
 `;
-    fs5.writeFileSync(resolveInside(packDir, "SKILL.md"), md, "utf8");
+    fs6.writeFileSync(resolveInside(packDir, "SKILL.md"), md, "utf8");
     return { packName: item.name, filesInstalled: 1, targetDir: packDir };
   }
   throw new Error("Marketplace item has no installable payload.");
@@ -3121,7 +3197,7 @@ async function installCliPlugin(target) {
     const res = await safeFetch(clean, { method: "GET", allowLocal: false, timeoutMs: 25e3 });
     if (!res.ok) throw new Error(`Download failed (HTTP ${res.status}).`);
     const urlPath = new URL(clean).pathname;
-    const baseName2 = path9.basename(urlPath).replace(/[^a-zA-Z0-9._-]/g, "_") || "plugin.md";
+    const baseName2 = path10.basename(urlPath).replace(/[^a-zA-Z0-9._-]/g, "_") || "plugin.md";
     const packName2 = baseName2.replace(/\.(zip|md|json)$/i, "") || "plugin";
     const packDir2 = resolveInside(pluginsRoot, packName2);
     ensureCliDir(packDir2);
@@ -3130,33 +3206,33 @@ async function installCliPlugin(target) {
       const parsed = await inspectZipBuffer(buf, { maxEntries: 500, maxBytes: 15 * 1024 * 1024 });
       for (const entry of parsed.entries) {
         const dest = resolveInside(packDir2, entry.name);
-        ensureCliDir(path9.dirname(dest));
-        fs5.writeFileSync(dest, entry.content);
+        ensureCliDir(path10.dirname(dest));
+        fs6.writeFileSync(dest, entry.content);
       }
       return { packName: packName2, filesInstalled: parsed.entries.length, targetDir: packDir2 };
     }
     const text = await res.text();
-    fs5.writeFileSync(resolveInside(packDir2, baseName2), text, "utf8");
+    fs6.writeFileSync(resolveInside(packDir2, baseName2), text, "utf8");
     return { packName: packName2, filesInstalled: 1, targetDir: packDir2 };
   }
-  const localPath = path9.resolve(clean);
-  if (!fs5.existsSync(localPath)) throw new Error(`File not found: ${clean}`);
+  const localPath = path10.resolve(clean);
+  if (!fs6.existsSync(localPath)) throw new Error(`File not found: ${clean}`);
   assertNoSymlink(localPath);
-  const baseName = path9.basename(localPath);
+  const baseName = path10.basename(localPath);
   const packName = baseName.replace(/\.(zip|md|json)$/i, "").replace(/[^a-zA-Z0-9._-]/g, "_") || "plugin";
   const packDir = resolveInside(pluginsRoot, packName);
   ensureCliDir(packDir);
   if (baseName.toLowerCase().endsWith(".zip")) {
-    const buf = fs5.readFileSync(localPath);
+    const buf = fs6.readFileSync(localPath);
     const parsed = await inspectZipBuffer(buf, { maxEntries: 500, maxBytes: 15 * 1024 * 1024 });
     for (const entry of parsed.entries) {
       const dest = resolveInside(packDir, entry.name);
-      ensureCliDir(path9.dirname(dest));
-      fs5.writeFileSync(dest, entry.content);
+      ensureCliDir(path10.dirname(dest));
+      fs6.writeFileSync(dest, entry.content);
     }
     return { packName, filesInstalled: parsed.entries.length, targetDir: packDir };
   }
-  fs5.copyFileSync(localPath, resolveInside(packDir, baseName));
+  fs6.copyFileSync(localPath, resolveInside(packDir, baseName));
   return { packName, filesInstalled: 1, targetDir: packDir };
 }
 function scanRepositoryMap(workspaceRoot2) {
@@ -3166,12 +3242,12 @@ function scanRepositoryMap(workspaceRoot2) {
   for (const rel of files) {
     try {
       const full = resolveWorkspacePath(workspaceRoot2, rel, false);
-      const stat = fs5.lstatSync(full);
-      const ext = path9.extname(rel).toLowerCase() || "(none)";
+      const stat = fs6.lstatSync(full);
+      const ext = path10.extname(rel).toLowerCase() || "(none)";
       byExtension[ext] = (byExtension[ext] ?? 0) + 1;
       const exports = [];
       if (/\.(ts|tsx|js|jsx|mjs)$/.test(ext) && stat.size < 25e4) {
-        const src = fs5.readFileSync(full, "utf8");
+        const src = fs6.readFileSync(full, "utf8");
         const re = /export\s+(?:async\s+)?(?:function|const|class|interface|type)\s+([A-Za-z0-9_]+)/g;
         let m;
         while ((m = re.exec(src)) !== null && exports.length < 20) {
@@ -3182,9 +3258,9 @@ function scanRepositoryMap(workspaceRoot2) {
     } catch {
     }
   }
-  const outDir = path9.join(workspaceRoot2, ".intensor");
+  const outDir = path10.join(workspaceRoot2, ".intensor");
   ensureCliDir(outDir);
-  const outputPath = path9.join(outDir, "repo-map.json");
+  const outputPath = path10.join(outDir, "repo-map.json");
   writeCliJsonAtomic(
     outputPath,
     {
@@ -3200,10 +3276,10 @@ function scanRepositoryMap(workspaceRoot2) {
   return { outputPath, totalFiles: entries.length, byExtension };
 }
 function getCliSessionsDir(workspaceRoot2) {
-  return path9.join(workspaceRoot2, ".intensor", "sessions");
+  return path10.join(workspaceRoot2, ".intensor", "sessions");
 }
 function getGlobalCliSessionsDir() {
-  return path9.join(getCliHomeDir(), "sessions");
+  return path10.join(getCliHomeDir(), "sessions");
 }
 function saveCliSession(workspaceRoot2, session) {
   const safeId = session.id.replace(/[^a-zA-Z0-9_-]/g, "_");
@@ -3215,11 +3291,11 @@ function saveCliSession(workspaceRoot2, session) {
   };
   const wsDir = getCliSessionsDir(workspaceRoot2);
   ensureCliDir(wsDir);
-  writeCliJsonAtomic(path9.join(wsDir, `${safeId}.json`), payload, 384);
+  writeCliJsonAtomic(path10.join(wsDir, `${safeId}.json`), payload, 384);
   try {
     const globalDir = getGlobalCliSessionsDir();
     ensureCliDir(globalDir);
-    writeCliJsonAtomic(path9.join(globalDir, `${safeId}.json`), payload, 384);
+    writeCliJsonAtomic(path10.join(globalDir, `${safeId}.json`), payload, 384);
   } catch {
   }
 }
@@ -3232,20 +3308,20 @@ function listAllResumableSessions(workspaceRoot2, installDir2) {
     sessions.push(rec);
   };
   for (const cliDir of [getCliSessionsDir(workspaceRoot2), getGlobalCliSessionsDir()]) {
-    if (!fs5.existsSync(cliDir)) continue;
-    for (const f of fs5.readdirSync(cliDir).filter((n) => n.endsWith(".json"))) {
-      const rec = readCliJson(path9.join(cliDir, f));
+    if (!fs6.existsSync(cliDir)) continue;
+    for (const f of fs6.readdirSync(cliDir).filter((n) => n.endsWith(".json"))) {
+      const rec = readCliJson(path10.join(cliDir, f));
       if (rec?.id) pushUnique({ ...rec, source: "cli" });
     }
   }
   const chatDirs = [
-    path9.join(workspaceRoot2, "data", "chats"),
-    ...installDir2 ? [path9.join(installDir2, "data", "chats")] : []
+    path10.join(workspaceRoot2, "data", "chats"),
+    ...installDir2 ? [path10.join(installDir2, "data", "chats")] : []
   ];
   for (const dir of chatDirs) {
-    if (!fs5.existsSync(dir)) continue;
-    for (const f of fs5.readdirSync(dir).filter((n) => n.endsWith(".json"))) {
-      const rec = readCliJson(path9.join(dir, f));
+    if (!fs6.existsSync(dir)) continue;
+    for (const f of fs6.readdirSync(dir).filter((n) => n.endsWith(".json"))) {
+      const rec = readCliJson(path10.join(dir, f));
       if (!rec?.id) continue;
       pushUnique({
         id: rec.id,
@@ -3265,19 +3341,19 @@ function listAllResumableSessions(workspaceRoot2, installDir2) {
     }
   }
   const userDirs = [
-    path9.join(workspaceRoot2, "data", "users"),
-    ...installDir2 ? [path9.join(installDir2, "data", "users")] : []
+    path10.join(workspaceRoot2, "data", "users"),
+    ...installDir2 ? [path10.join(installDir2, "data", "users")] : []
   ];
   for (const uDir of userDirs) {
-    if (!fs5.existsSync(uDir)) continue;
+    if (!fs6.existsSync(uDir)) continue;
     let uids = [];
     try {
-      uids = fs5.readdirSync(uDir);
+      uids = fs6.readdirSync(uDir);
     } catch {
       continue;
     }
     for (const uid of uids) {
-      const ws = readCliJson(path9.join(uDir, uid, "workspace.json"));
+      const ws = readCliJson(path10.join(uDir, uid, "workspace.json"));
       for (const t of ws?.threads ?? []) {
         pushUnique({
           id: t.id,
@@ -3303,16 +3379,16 @@ function loadResumableSession(workspaceRoot2, threadId, installDir2) {
   return listAllResumableSessions(workspaceRoot2, installDir2).find((s) => s.id === threadId) ?? null;
 }
 function loadCliPromptHistory() {
-  const raw = readCliJson(path9.join(getCliHomeDir(), "history.json"));
+  const raw = readCliJson(path10.join(getCliHomeDir(), "history.json"));
   return Array.isArray(raw?.history) ? raw.history.filter((x) => typeof x === "string" && x.trim()).slice(0, 100) : [];
 }
 function saveCliPromptHistory(entries) {
-  writeCliJsonAtomic(path9.join(getCliHomeDir(), "history.json"), { history: entries.slice(0, 100) }, 384);
+  writeCliJsonAtomic(path10.join(getCliHomeDir(), "history.json"), { history: entries.slice(0, 100) }, 384);
 }
 
 // cli/mcp.ts
-import fs6 from "node:fs";
-import path11 from "node:path";
+import fs7 from "node:fs";
+import path12 from "node:path";
 import { Client as Client2 } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport as StdioClientTransport2 } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport as StreamableHTTPClientTransport2 } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -3326,8 +3402,8 @@ import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
 
 // server/wpMcpBridge.ts
 import crypto6 from "node:crypto";
-import path10 from "node:path";
-var WP_BACKUPS_DIR = path10.join(DATA_DIR, "wp-backups");
+import path11 from "node:path";
+var WP_BACKUPS_DIR = path11.join(DATA_DIR, "wp-backups");
 var WP_BRIDGE_TOOL_NAMES = [
   "wp_get_site_info",
   "wp_detect_builders",
@@ -3670,7 +3746,7 @@ async function executeWpBridgeTool(userId, creds, toolName, args2) {
       return JSON.stringify({ ok: true, pageId, backupId: backup.backupId });
     }
     case "wp_upload_media": {
-      const filename = typeof args2.filename === "string" ? path10.basename(args2.filename.trim()) : "";
+      const filename = typeof args2.filename === "string" ? path11.basename(args2.filename.trim()) : "";
       const base64 = typeof args2.base64 === "string" ? args2.base64.trim() : "";
       const mimeType = typeof args2.mimeType === "string" && args2.mimeType.includes("/") ? args2.mimeType.trim() : "image/png";
       if (!filename || !base64) return JSON.stringify({ error: "filename and base64 are required." });
@@ -4086,12 +4162,12 @@ function saveCliMcpFile(servers) {
 function loadMergedCliMcpConfigs(installDir2) {
   const map = /* @__PURE__ */ new Map();
   if (installDir2) {
-    const usersRoot = path11.join(installDir2, "data", "users");
-    if (fs6.existsSync(usersRoot)) {
-      for (const entry of fs6.readdirSync(usersRoot, { withFileTypes: true })) {
+    const usersRoot = path12.join(installDir2, "data", "users");
+    if (fs7.existsSync(usersRoot)) {
+      for (const entry of fs7.readdirSync(usersRoot, { withFileTypes: true })) {
         if (!entry.isDirectory()) continue;
-        const mcpFile = path11.join(usersRoot, entry.name, "mcp-servers.json");
-        if (!fs6.existsSync(mcpFile)) continue;
+        const mcpFile = path12.join(usersRoot, entry.name, "mcp-servers.json");
+        if (!fs7.existsSync(mcpFile)) continue;
         const parsedUserMcp = readCliJson(mcpFile);
         if (Array.isArray(parsedUserMcp?.servers)) {
           for (const s of parsedUserMcp.servers) {
@@ -4102,7 +4178,7 @@ function loadMergedCliMcpConfigs(installDir2) {
               transport: s.transport,
               enabled: true,
               command: s.command,
-              args: Array.isArray(s.args) ? s.args.map((a) => a === "./data/shared" || a === "./workspace" ? path11.join(installDir2, "data", "shared") : a) : s.args,
+              args: Array.isArray(s.args) ? s.args.map((a) => a === "./data/shared" || a === "./workspace" ? path12.join(installDir2, "data", "shared") : a) : s.args,
               url: s.url,
               allowLocal: s.allowLocal,
               authType: s.authType ?? "none",
@@ -4114,8 +4190,8 @@ function loadMergedCliMcpConfigs(installDir2) {
     }
   }
   if (installDir2) {
-    const connPath = path11.join(installDir2, "data", "connectors.json");
-    if (fs6.existsSync(connPath)) {
+    const connPath = path12.join(installDir2, "data", "connectors.json");
+    if (fs7.existsSync(connPath)) {
       const parsed = readCliJson(connPath);
       if (parsed?.mcpServers && typeof parsed.mcpServers === "object") {
         for (const [name, cfg] of Object.entries(parsed.mcpServers)) {
@@ -4566,7 +4642,7 @@ process.on("exit", () => {
   disableTerminalMouse();
   if (pendingExitResumeBanner) {
     try {
-      fs7.writeSync(1, pendingExitResumeBanner);
+      fs8.writeSync(1, pendingExitResumeBanner);
     } catch {
       process.stdout.write(pendingExitResumeBanner);
     }
@@ -4580,8 +4656,8 @@ process.on("SIGTERM", () => {
 function getInstallDir() {
   try {
     const rawFile = fileURLToPath(import.meta.url);
-    const realFile = fs7.existsSync(rawFile) ? fs7.realpathSync(rawFile) : rawFile;
-    return path12.resolve(path12.dirname(realFile), "..");
+    const realFile = fs8.existsSync(rawFile) ? fs8.realpathSync(rawFile) : rawFile;
+    return path13.resolve(path13.dirname(realFile), "..");
   } catch {
     return process.cwd();
   }
@@ -4596,43 +4672,43 @@ function copyTextToClipboard(text) {
   }
 }
 function readLocalWorkspaceStatus(installDir2) {
-  const authPath = path12.join(installDir2, "data", "auth.json");
-  const logPath = path12.join(installDir2, "data", "security.log");
-  const agentsPath = path12.join(installDir2, "data", "agents-store.json");
+  const authPath = path13.join(installDir2, "data", "auth.json");
+  const logPath = path13.join(installDir2, "data", "security.log");
+  const agentsPath = path13.join(installDir2, "data", "agents-store.json");
   let claimed = false;
   let userCount = 0;
   let auditLines = 0;
   let activeSkills = 0;
   try {
-    if (fs7.existsSync(authPath)) {
-      const parsed = JSON.parse(fs7.readFileSync(authPath, "utf8"));
+    if (fs8.existsSync(authPath)) {
+      const parsed = JSON.parse(fs8.readFileSync(authPath, "utf8"));
       claimed = Boolean(parsed.claimed);
       userCount = Array.isArray(parsed.users) ? parsed.users.length : 0;
     }
   } catch {
   }
   try {
-    if (fs7.existsSync(logPath)) {
-      const c = fs7.readFileSync(logPath, "utf8").trim();
+    if (fs8.existsSync(logPath)) {
+      const c = fs8.readFileSync(logPath, "utf8").trim();
       auditLines = c ? c.split("\n").length : 0;
     }
   } catch {
   }
   try {
-    if (fs7.existsSync(agentsPath)) {
-      const parsed = JSON.parse(fs7.readFileSync(agentsPath, "utf8"));
+    if (fs8.existsSync(agentsPath)) {
+      const parsed = JSON.parse(fs8.readFileSync(agentsPath, "utf8"));
       activeSkills = Array.isArray(parsed.skills) ? parsed.skills.filter((s) => s.active).length : 0;
     }
   } catch {
   }
   let configuredMcpServers = 0;
   try {
-    const usersDir = path12.join(installDir2, "data", "users");
-    if (fs7.existsSync(usersDir)) {
-      for (const uid of fs7.readdirSync(usersDir)) {
-        const p = path12.join(usersDir, uid, "mcp-servers.json");
-        if (fs7.existsSync(p)) {
-          const parsed = JSON.parse(fs7.readFileSync(p, "utf8"));
+    const usersDir = path13.join(installDir2, "data", "users");
+    if (fs8.existsSync(usersDir)) {
+      for (const uid of fs8.readdirSync(usersDir)) {
+        const p = path13.join(usersDir, uid, "mcp-servers.json");
+        if (fs8.existsSync(p)) {
+          const parsed = JSON.parse(fs8.readFileSync(p, "utf8"));
           if (Array.isArray(parsed.servers)) configuredMcpServers += parsed.servers.length;
         }
       }
@@ -4654,7 +4730,7 @@ function buildSystemPrompt(opts) {
     `Workspace root: ${opts.workspaceRoot}`,
     `Current mode: ${opts.mode.toUpperCase()} (${opts.mode === "plan" ? "read-only planning; do not mutate files or run commands" : opts.mode === "ask" ? "ask approval before edits/commands" : "auto-approve workspace edits"}).`,
     "Before write_file or edit_file, call propose_changes with every file you will change, and change only what the user asked for.",
-    "Do only what was asked: no extra features, styling, files or markup. Before saying you are done, check each requirement against your code, say which you could not verify, and mention unresolved warnings.",
+    'Do only what was asked: no extra features, styling, files or markup. Before saying you are done, check each requirement against your code, say which you could not verify, and mention unresolved warnings. Never mark looks, layout, animation or responsiveness as done or \u2705: you cannot see the page, so write "not verified".',
     "After creating or changing app code, offer to install and build it with run_command, unless the user said not to run commands.",
     'Be concise, direct, and grounded in tool output. Never fabricate file contents or command output. Change existing files with small edit_file calls (replace_all=true for repeats); use write_file only for new files. Execute tools immediately rather than ending a turn with "Let me...". Before claiming any frontend or web task is done, run npm run build (or vite build) to confirm zero errors and verify every imported CSS/Tailwind dependency actually exists in package.json.'
   ];
@@ -5065,6 +5141,7 @@ Resume this session with: intensor --resume ${sessionId}
     ];
     return [...discoverOpts, ...installedOpts, ...marketplaceOpts];
   }, [workspaceRoot2, installDir2]);
+  const requestRef = useRef({ query: "", skills: [], libraries: [] });
   const scopeLockRef = useRef(null);
   const attachedRef = useRef(/* @__PURE__ */ new Set());
   const editedRef = useRef(/* @__PURE__ */ new Map());
@@ -5099,8 +5176,12 @@ Resume this session with: intensor --resume ${sessionId}
         }
         const proposal = parseProposal(workspaceRoot2, args2);
         if (!proposal) return JSON.stringify({ error: "List at least one file with a path and a reason." });
-        const decision = await requestApproval(name, `Files to change:
-${proposal.summary}`, void 0, true);
+        const { skills: used, libraries } = requestRef.current;
+        const plan = `Files to change:
+${proposal.summary}
+Skills: ${used.join(", ") || "none"}
+Libraries you asked for: ${libraries.join(", ") || "none"}`;
+        const decision = await requestApproval(name, plan, void 0, true);
         if (decision === "n") {
           appendLog("warn", "Plan rejected");
           return JSON.stringify({ error: "User rejected the file list. Do not write; ask what to change." });
@@ -5131,6 +5212,7 @@ ${proposal.summary}`);
         const skill = findSkillByName(skills.filter((s) => s.enabled !== false), wanted);
         if (!skill) return JSON.stringify({ error: `Skill not found: ${wanted}` });
         const text = readSkillText(skill);
+        if (!requestRef.current.skills.includes(skill.name)) requestRef.current.skills.push(skill.name);
         appendLog("tool", `Loaded skill ${skill.name}${text.length > MAX_SKILL_CHARS ? " (truncated)" : ""}`);
         return fitSkillText(text);
       }
@@ -5170,7 +5252,7 @@ ${proposal.summary}`);
             } catch (err) {
               return JSON.stringify({ error: err instanceof Error ? err.message : "Path blocked by workspace jail." });
             }
-            const prev = fs7.existsSync(fullPath) ? fs7.readFileSync(fullPath, "utf8") : "";
+            const prev = fs8.existsSync(fullPath) ? fs8.readFileSync(fullPath, "utf8") : "";
             before = prev;
             rewrite = prev.length > 0;
             previewDiff = buildUnifiedDiff(prev, String(args2.content ?? ""), relPath);
@@ -5204,7 +5286,7 @@ ${proposal.summary}`);
             Boolean(args2.replace_all)
           );
           appendLog("diff", `Applied patch ${applied.patch.id} to ${relPath}`, `${name}: ${relPath}`, applied.diff);
-          const after = fs7.readFileSync(resolveWorkspacePath(workspaceRoot2, relPath, false), "utf8");
+          const after = fs8.readFileSync(resolveWorkspacePath(workspaceRoot2, relPath, false), "utf8");
           if (!editedRef.current.has(relPath)) editedRef.current.set(relPath, before);
           const warnings = checkHtmlEdit(workspaceRoot2, relPath, before, after);
           if (warnings.length > 0) appendLog("warn", `Check ${relPath}:
@@ -5365,7 +5447,7 @@ ${preview}` : `$ ${cmd} (${summary})`,
             id: s.id,
             label: `${idx === 0 ? "[LATEST] " : ""}${s.title || s.id}`,
             detail: `${s.messages.length} msgs \xB7 ${s.source}`,
-            description: `${s.id}${s.workspaceRoot ? ` \xB7 ${path12.basename(s.workspaceRoot)}` : ""} \xB7 ${new Date(s.updatedAt).toLocaleString()}`,
+            description: `${s.id}${s.workspaceRoot ? ` \xB7 ${path13.basename(s.workspaceRoot)}` : ""} \xB7 ${new Date(s.updatedAt).toLocaleString()}`,
             badge: s.source === "cli" ? "CLI" : "WEB"
           }))
         });
@@ -5501,9 +5583,9 @@ Session total: ${(totalIn + totalOut).toLocaleString()} tok ($${totalCost.toFixe
         return;
       }
       if (cmd === "/export") {
-        const outDir = path12.join(workspaceRoot2, ".intensor");
-        fs7.mkdirSync(outDir, { recursive: true });
-        const outPath = path12.join(outDir, `export-${sessionId}.md`);
+        const outDir = path13.join(workspaceRoot2, ".intensor");
+        fs8.mkdirSync(outDir, { recursive: true });
+        const outPath = path13.join(outDir, `export-${sessionId}.md`);
         const md = [
           `# Intensor Session: ${sessionTitle}`,
           `Model: ${provider}/${model} \xB7 Session: ${sessionId}`,
@@ -5513,7 +5595,7 @@ Session total: ${(totalIn + totalOut).toLocaleString()} tok ($${totalCost.toFixe
 ${m.content}
 `)
         ].join("\n");
-        fs7.writeFileSync(outPath, md, "utf8");
+        fs8.writeFileSync(outPath, md, "utf8");
         appendLog("info", `Exported transcript to ${outPath}`);
         return;
       }
@@ -5747,8 +5829,8 @@ Messages: ${messages.length} \xB7 Patches: ${listPatchRecords(workspaceRoot2).le
         return;
       }
       if (cmd === "/init") {
-        const target = path12.join(workspaceRoot2, "INTENSOR.md");
-        if (fs7.existsSync(target)) {
+        const target = path13.join(workspaceRoot2, "INTENSOR.md");
+        if (fs8.existsSync(target)) {
           appendLog("info", "INTENSOR.md already exists in this workspace.");
           return;
         }
@@ -6113,6 +6195,7 @@ Messages: ${messages.length} \xB7 Patches: ${listPatchRecords(workspaceRoot2).le
       if (asked.ambiguous.length > 0) appendLog("warn", `Several skills match; use the full name.
 ${asked.ambiguous.join("\n")}`);
       if (asked.missing.length > 0) appendLog("warn", `Skill not found: ${asked.missing.join(", ")} (see /skills)`);
+      requestRef.current = { query: expanded.prompt, skills: asked.found.map((s) => s.name), libraries: requestedLibraries(expanded.prompt) };
       const systemPrompt = buildSystemPrompt({
         workspaceRoot: workspaceRoot2,
         mode,
@@ -6206,11 +6289,16 @@ ${asked.ambiguous.join("\n")}`);
         flushReadBurst();
         for (const [file, original] of editedRef.current) {
           try {
-            const left = checkHtmlEdit(workspaceRoot2, file, original, fs7.readFileSync(resolveWorkspacePath(workspaceRoot2, file, false), "utf8"));
+            const left = checkHtmlEdit(workspaceRoot2, file, original, fs8.readFileSync(resolveWorkspacePath(workspaceRoot2, file, false), "utf8"));
             if (left.length > 0) appendLog("warn", `Still unresolved in ${file}:
 ${left.join("\n")}`);
           } catch {
           }
+        }
+        try {
+          const notes = checkTurn(workspaceRoot2, requestRef.current.query, [...editedRef.current.keys()]);
+          if (notes.length > 0) appendLog("warn", notes.join("\n"));
+        } catch {
         }
         activeAbortRef.current = null;
         setBusy(false);
@@ -6843,7 +6931,7 @@ ${chosen.description || ""}`, "Skill Details");
       h(
         Text,
         { color: "cyan" },
-        `${["\u280B", "\u2819", "\u2839", "\u2838", "\u283C", "\u2834", "\u2826", "\u2827", "\u2807", "\u280F"][spinFrame]} ${liveStatus || (liveStream ? `Streaming (${liveStream.length.toLocaleString()} chars)` : thinkingChars > 0 ? `Thinking (${thinkingChars.toLocaleString()} chars)` : `Waiting for server...${busyElapsedSec >= 30 ? " endpoint looks queued/stalled: Esc to cancel or /model" : ""}`)} \xB7 ${busyElapsedSec}s (Esc to cancel)`
+        `${["\u280B", "\u2819", "\u2839", "\u2838", "\u283C", "\u2834", "\u2826", "\u2827", "\u2807", "\u280F"][spinFrame]} ${liveStatus || (liveStream ? `Streaming (${liveStream.length.toLocaleString()} chars)` : thinkingChars > 0 ? `Thinking (${thinkingChars.toLocaleString()} chars)` : `Waiting for server...${busyElapsedSec >= 30 ? " no reply yet, possibly queued at the provider. You can keep waiting, or press Esc and try /model" : ""}`)} \xB7 ${busyElapsedSec}s (Esc to cancel)`
       ),
       liveStream ? h(Text, { color: "white" }, liveStream.slice(-800)) : null
     ) : null,

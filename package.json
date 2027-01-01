@@ -63,6 +63,7 @@
     "typescript": "^7.0.2"
   },
   "overrides": {
-    "esbuild": "$esbuild"
+    "esbuild": "$esbuild",
+    "image-size": "2.0.4"
   }
 }
